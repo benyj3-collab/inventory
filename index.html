@@ -455,7 +455,7 @@ body{
     </div>
     <hr style="border:none;border-top:1px solid var(--border);margin:16px 0 12px;">
     <button class="clear-all-btn" onclick="closeSettings();showClearAllConfirm();">🗑️ מחק הכל והתחל ספירה חדשה</button>
-    <div style="text-align:center;margin-top:14px;font-size:0.72rem;color:var(--fg-dim);opacity:0.6;">גרסה 1.0</div>
+    <div style="text-align:center;margin-top:14px;font-size:0.72rem;color:var(--fg-dim);opacity:0.6;">גרסה 1.1</div>
   </div>
 </div>
 
@@ -707,10 +707,8 @@ async function startCamera(){
           }
 
           for(const bc of barcodes){
-            if(bc.rawValue){
-              nativeFoundBarcode = true;
-              if(iosAutoFallbackTimer){ clearTimeout(iosAutoFallbackTimer); iosAutoFallbackTimer = null; }
-              onScanSuccess(bc.rawValue);
+            if(bc.rawValue && validateBarcode(bc.rawValue)){
+              confirmScan(bc.rawValue);
               break;
             }
           }
@@ -766,7 +764,7 @@ function startCameraFallback(){
   scanner.start(
     {facingMode:"environment"},
     scanConfig,
-    onScanSuccess, ()=>{}
+    (code)=>{ if(validateBarcode(code)) confirmScan(code); }, ()=>{}
   ).then(()=>{
     cameraActive = true;
     document.getElementById("camStartBtn").style.display="none";
@@ -843,6 +841,56 @@ document.addEventListener("visibilitychange", ()=>{
     }
   }
 });
+
+// ===== BARCODE VALIDATION & MULTI-READ CONFIRMATION =====
+function validateBarcode(code){
+  if(!code || code.length < 4) return false;
+  // EAN-13 checksum validation
+  if(code.length === 13 && /^\d{13}$/.test(code)){
+    let sum = 0;
+    for(let i = 0; i < 12; i++) sum += parseInt(code[i]) * (i % 2 === 0 ? 1 : 3);
+    const check = (10 - (sum % 10)) % 10;
+    return check === parseInt(code[12]);
+  }
+  // EAN-8 checksum validation
+  if(code.length === 8 && /^\d{8}$/.test(code)){
+    let sum = 0;
+    for(let i = 0; i < 7; i++) sum += parseInt(code[i]) * (i % 2 === 0 ? 3 : 1);
+    const check = (10 - (sum % 10)) % 10;
+    return check === parseInt(code[7]);
+  }
+  // UPC-A checksum (12 digits)
+  if(code.length === 12 && /^\d{12}$/.test(code)){
+    let sum = 0;
+    for(let i = 0; i < 11; i++) sum += parseInt(code[i]) * (i % 2 === 0 ? 3 : 1);
+    const check = (10 - (sum % 10)) % 10;
+    return check === parseInt(code[11]);
+  }
+  // Other formats (Code128, Code39, ITF etc) — accept as-is
+  return true;
+}
+
+// Require multiple consecutive identical reads before accepting
+let scanConfirmBuffer = "";
+let scanConfirmCount = 0;
+const REQUIRED_CONFIRMS = 3; // need 3 identical reads in a row
+
+function confirmScan(code){
+  if(code === scanConfirmBuffer){
+    scanConfirmCount++;
+  } else {
+    scanConfirmBuffer = code;
+    scanConfirmCount = 1;
+  }
+  if(scanConfirmCount >= REQUIRED_CONFIRMS){
+    scanConfirmBuffer = "";
+    scanConfirmCount = 0;
+    // Also update iOS fallback flag
+    if(typeof nativeFoundBarcode !== 'undefined') nativeFoundBarcode = true;
+    if(typeof iosAutoFallbackTimer !== 'undefined' && iosAutoFallbackTimer){ clearTimeout(iosAutoFallbackTimer); iosAutoFallbackTimer = null; }
+    onScanSuccess(code);
+  }
+}
 
 let lastScanTime = 0;
 function onScanSuccess(code){
@@ -1337,7 +1385,7 @@ function showToast(msg){
   setTimeout(()=>toast.remove(),2000);
 }
 function esc(s){const d=document.createElement("div");d.textContent=s;return d.innerHTML;}
-const APP_VERSION = "1.0";
+const APP_VERSION = "1.1";
 document.getElementById("appVersionFooter").textContent = "v" + APP_VERSION;
 </script>
 </body>
