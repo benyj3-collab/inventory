@@ -455,7 +455,7 @@ body{
     </div>
     <hr style="border:none;border-top:1px solid var(--border);margin:16px 0 12px;">
     <button class="clear-all-btn" onclick="closeSettings();showClearAllConfirm();">🗑️ מחק הכל והתחל ספירה חדשה</button>
-    <div style="text-align:center;margin-top:14px;font-size:0.72rem;color:var(--fg-dim);opacity:0.6;">גרסה 1.3</div>
+    <div style="text-align:center;margin-top:14px;font-size:0.72rem;color:var(--fg-dim);opacity:0.6;">גרסה 1.4</div>
   </div>
 </div>
 
@@ -668,51 +668,65 @@ async function startCamera(){
       }
     }catch(e){}
 
-    // Canvas for detection
-    const fullCanvas = document.createElement("canvas");
-    const fullCtx = fullCanvas.getContext("2d",{willReadFrequently:true});
-    const cropCanvas = document.createElement("canvas");
-    const cropCtx = cropCanvas.getContext("2d",{willReadFrequently:true});
+    // Canvas for detection — downsampled for speed
+    const scanCanvas = document.createElement("canvas");
+    const scanCtx = scanCanvas.getContext("2d",{willReadFrequently:true});
 
-    // Scan loop — faster rates for better responsiveness
+    // Optimized scan loop using requestAnimationFrame + throttle
     let scanning = false;
-    const scanRate = isIOS ? 60 : 33; // iOS: ~17fps, Android: ~30fps
-    nativeScanInterval = setInterval(async ()=>{
+    let lastVideoTime = -1;
+    const minScanGap = isIOS ? 50 : 16; // iOS: ~20fps, Android: ~60fps (rAF-limited)
+    let lastScanTS = 0;
+
+    function scanFrame(ts){
+      if(!cameraActive) return;
+      nativeScanInterval = requestAnimationFrame(scanFrame);
+
+      // Throttle scan rate
+      if(ts - lastScanTS < minScanGap) return;
+      lastScanTS = ts;
+
       if(video.readyState < 2 || scanning) return;
+      // Skip if video frame hasn't changed
+      if(video.currentTime === lastVideoTime) return;
+      lastVideoTime = video.currentTime;
+
       scanning = true;
+      (async ()=>{
       try {
         const vw = video.videoWidth, vh = video.videoHeight;
         if(vw === 0 || vh === 0){ scanning = false; return; }
 
         let barcodes = [];
 
-        if(isIOS || detectorName === "ZXing-WASM"){
-          // ZXing WASM: detect via canvas (required for WASM decoder)
-          fullCanvas.width = vw;
-          fullCanvas.height = vh;
-          fullCtx.drawImage(video, 0, 0, vw, vh);
-          barcodes = await detector.detect(fullCanvas);
-
-          // Try center crop if full frame found nothing
-          if(barcodes.length === 0){
-            const cw = Math.round(vw * 0.7);
-            const ch = Math.round(vh * 0.5);
-            cropCanvas.width = cw;
-            cropCanvas.height = ch;
-            cropCtx.drawImage(video, (vw-cw)/2, (vh-ch)/2, cw, ch, 0, 0, cw, ch);
-            barcodes = await detector.detect(cropCanvas);
-          }
-        } else {
-          // Android native: detect directly from video (fast & reliable via ML Kit)
+        if(detectorName !== "ZXing-WASM" && !isIOS){
+          // Android native: detect directly from video (fastest — GPU via ML Kit)
           barcodes = await detector.detect(video);
+        } else {
+          // ZXing WASM / iOS: use downsampled canvas for speed
+          // Center crop first (most barcodes are in center) with downsampling
+          const targetW = 640;
+          const scale = targetW / vw;
+          const targetH = Math.round(vh * scale);
+          // Center crop: 70% width, 50% height of downsampled
+          const cw = Math.round(targetW * 0.7);
+          const ch = Math.round(targetH * 0.5);
+          scanCanvas.width = cw;
+          scanCanvas.height = ch;
+          // Draw center region from video directly to small canvas
+          const sx = Math.round(vw * 0.15);
+          const sy = Math.round(vh * 0.25);
+          const sw = Math.round(vw * 0.7);
+          const sh = Math.round(vh * 0.5);
+          scanCtx.drawImage(video, sx, sy, sw, sh, 0, 0, cw, ch);
+          barcodes = await detector.detect(scanCanvas);
 
+          // Fallback: full frame downsampled
           if(barcodes.length === 0){
-            const cw = Math.round(vw * 0.7);
-            const ch = Math.round(vh * 0.5);
-            cropCanvas.width = cw;
-            cropCanvas.height = ch;
-            cropCtx.drawImage(video, (vw-cw)/2, (vh-ch)/2, cw, ch, 0, 0, cw, ch);
-            barcodes = await detector.detect(cropCanvas);
+            scanCanvas.width = targetW;
+            scanCanvas.height = targetH;
+            scanCtx.drawImage(video, 0, 0, targetW, targetH);
+            barcodes = await detector.detect(scanCanvas);
           }
         }
 
@@ -724,7 +738,9 @@ async function startCamera(){
         }
       }catch(e){}
       scanning = false;
-    }, scanRate);
+      })();
+    }
+    nativeScanInterval = requestAnimationFrame(scanFrame);
 
     cameraActive = true;
     document.getElementById("camStartBtn").style.display="none";
@@ -747,9 +763,9 @@ function toggleTorch(){
 }
 
 function stopCamera(){
-  // Stop scanner interval
+  // Stop scanner
   if(nativeScanInterval){
-    clearInterval(nativeScanInterval);
+    cancelAnimationFrame(nativeScanInterval);
     nativeScanInterval = null;
   }
   if(videoStream){
@@ -813,10 +829,11 @@ function validateBarcode(code){
   return true;
 }
 
-// Require multiple consecutive identical reads before accepting
+// Require consecutive identical reads before accepting
 let scanConfirmBuffer = "";
 let scanConfirmCount = 0;
-const REQUIRED_CONFIRMS = 2; // need 2 identical reads in a row (ZXing is accurate enough for 2)
+// Android native is very accurate (ML Kit) — 1 read enough; ZXing/iOS needs 2
+const REQUIRED_CONFIRMS = (hasNativeDetector && !isIOS) ? 1 : 2;
 
 function confirmScan(code){
   if(code === scanConfirmBuffer){
@@ -834,9 +851,9 @@ function confirmScan(code){
 
 let lastScanTime = 0;
 function onScanSuccess(code){
-  // Debounce: ignore same scan within 2 seconds
+  // Debounce: ignore same scan within 1.5 seconds
   const now = Date.now();
-  if(now - lastScanTime < 2000) return;
+  if(now - lastScanTime < 1500) return;
   lastScanTime = now;
 
   // Audio + vibrate feedback
@@ -1325,7 +1342,7 @@ function showToast(msg){
   setTimeout(()=>toast.remove(),2000);
 }
 function esc(s){const d=document.createElement("div");d.textContent=s;return d.innerHTML;}
-const APP_VERSION = "1.3";
+const APP_VERSION = "1.4";
 document.getElementById("appVersionFooter").textContent = "v" + APP_VERSION;
 </script>
 </body>
